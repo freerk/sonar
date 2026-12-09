@@ -36,11 +36,22 @@ import shutil
 import logging
 
 
+# Consecutive checks without a default route, while a WiFi interface exists,
+# before Sonar treats the WiFi link as lost and restarts it. With the default
+# interval of 60 seconds this is about three minutes, which leaves enough room
+# for a normal boot (see #12) before Sonar steps in.
+NO_ROUTE_RESTART_CHECKS = 3
+
+
 class SonarDaemon:
     """Sonar - A WiFi Keepalive Daemon"""
 
     def __init__(self, config_path=None):
         self.config = {}
+        # Last WiFi interface that carried the default route, and how many
+        # consecutive checks have found no default route at all.
+        self.last_wifi_interface = None
+        self.no_route_checks = 0
         # Set up logging
         self.logger = logging.getLogger("sonar")
         self.logger.setLevel(logging.INFO)
@@ -164,6 +175,39 @@ class SonarDaemon:
             self.logger.error(f"Error retrieving default gateway: {e}")
             return None
 
+    def get_wifi_interfaces(self):
+        """Return the names of all wireless network interfaces."""
+        try:
+            return sorted(name for name in os.listdir("/sys/class/net")
+                          if os.path.isdir(f"/sys/class/net/{name}/wireless"))
+        except OSError:
+            return []
+
+    def handle_missing_route(self):
+        """Restart WiFi when the default route stays gone.
+
+        When the WiFi link drops hard (for example after NetworkManager gives
+        up with reason 'no-secrets', or after the interface was deactivated),
+        the default route disappears. Without a route there is nothing to
+        ping, so the regular ping check never runs and never restarts WiFi.
+        Count those checks instead, and restart once the route has been
+        missing for NO_ROUTE_RESTART_CHECKS checks in a row.
+        """
+        wifi_interfaces = self.get_wifi_interfaces()
+        if not wifi_interfaces:
+            self.no_route_checks = 0
+            return
+
+        self.no_route_checks += 1
+        if self.no_route_checks < NO_ROUTE_RESTART_CHECKS:
+            return
+
+        interface = self.last_wifi_interface or wifi_interfaces[0]
+        self.logger.info(f"No default route for {self.no_route_checks} checks"
+                         f" in a row – treating WiFi on {interface} as lost.")
+        self.restart_wifi(interface)
+        self.no_route_checks = 0
+
     def restart_wifi(self, interface="wlan0"):
         exists_wpa_cli = shutil.which("wpa_cli")
         is_dhcpcd_active = self._is_service_active("dhcpcd")
@@ -219,8 +263,11 @@ class SonarDaemon:
 
             if not gateway:
                 self.logger.warning("No default gateway found. Retrying...")
+                self.handle_missing_route()
                 time.sleep(self.config['interval'])
                 continue
+
+            self.no_route_checks = 0
 
             if not gateway['interface'].startswith(('wl', 'wlan', 'wlp')):
                 self.logger.debug(f"No WiFi interface active for the default gateway."
@@ -228,6 +275,8 @@ class SonarDaemon:
                                   f" Retrying...")
                 time.sleep(self.config['interval'])
                 continue
+
+            self.last_wifi_interface = gateway['interface']
 
             target = self.config['target']
             if target == "auto":
